@@ -163,6 +163,10 @@ on('GET', '/invite/(?<token>[\\w-]+)', ctx => {
   if (!invite) {
     return ctx.fail(410, INVITE_GONE);
   }
+  // Groups off: a group link neither joins nor makes an account (POST /invite/:token/join refuses it too).
+  if (invite.group_id && !groupsEnabled()) {
+    return ctx.fail(404, 'errors.groupsOff');
+  }
   if (invite.group_id && ctx.user) {
     return ctx.html(views.joinGroupPage(ctx.user, invite.token, invite.group_name));
   }
@@ -177,13 +181,21 @@ on('POST', '/invite/(?<token>[\\w-]+)', async ctx => {
   if (!invite) {
     return ctx.fail(410, INVITE_GONE);
   }
+  if (invite.group_id && !groupsEnabled()) {
+    return ctx.fail(404, 'errors.groupsOff');
+  }
   if (invite.group_id && !invite.can_create) {
     return ctx.fail(403, 'errors.memberInvitesOff');
+  }
+  const isReset = Boolean(invite.user_id);
+  // New accounts share the login's limits (auth.js), in their own counters; a password reset link is not counted.
+  if (!isReset && !auth.signupAllowed(ctx.ip)) {
+    logEvent({ ip: ctx.ip, action: 'account creation refused (rate limit)' });
+    return ctx.fail(429, TOO_MANY);
   }
 
   const password = ctx.body.get('password') || '';
   const name = cleanText(ctx.body.get('name'), 40);
-  const isReset = Boolean(invite.user_id);
   const errors = {};
   if (!isReset && !name) {
     errors.name = t(ctx.lang, 'errors.nameRequired');
@@ -198,6 +210,9 @@ on('POST', '/invite/(?<token>[\\w-]+)', async ctx => {
       { errors, name, groupName: invite.group_name }), 400);
   }
 
+  if (!isReset) {
+    auth.signupAttempted(ctx.ip);
+  }
   const passwordHash = await auth.hashPassword(password);
   const userId = tx(() => {
     // Consumed inside the transaction: two submissions of the same link cannot both succeed.
@@ -1518,7 +1533,7 @@ on('POST', '/settings/invite', ctx => {
 
 // The secret iCal link is read once before it is saved, so a wrong link is refused with the reason.
 // webcal:// is the same address over https. Only https: the server fetches what members paste.
-// ponytail: private / LAN addresses are not blocked; add that if people you do not trust can get an account.
+// Private / LAN addresses and redirects off https are refused (http.get in src/sync.js).
 on('POST', '/settings/calendars', async ctx => {
   const url = cleanText(ctx.body.get('url'), 2000).replace(/^webcal:\/\//i, 'https://');
   const label = cleanText(ctx.body.get('label'), 60);
@@ -1826,10 +1841,11 @@ on('POST', '/admin/options', ctx => {
     if (groupsOn) {
       shareWithCreatorGroups();
     }
-    if (!memberInvites) {
-      // Turning it off takes effect now: the links members made and nobody used yet stop working too.
-      // Group links stay: they still bring in people who have an account (getInvite's can_create).
-      run(`DELETE FROM invites WHERE used_at IS NULL AND user_id IS NULL AND group_id IS NULL
+    if (!memberInvites && ctx.user.member_invites) {
+      // Turning it off takes effect now: the links members made and nobody used yet are deleted, group links
+      // included, so none of them can make an account again when it goes back on. Group links members make
+      // while it is off only bring in people who have an account (getInvite's can_create), so they are kept.
+      run(`DELETE FROM invites WHERE used_at IS NULL AND user_id IS NULL
              AND created_by IN (SELECT id FROM users WHERE is_admin = 0)`);
     }
   });

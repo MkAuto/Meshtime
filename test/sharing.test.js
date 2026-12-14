@@ -213,3 +213,52 @@ test('a group link for anyone: only its owner or an admin makes one; until a dat
   run('UPDATE invites SET expires_at = ? WHERE token = ?', new Date(Date.now() - 1000).toISOString(), until);
   assert.equal((await request('GET', `/invite/${until}`, null)).status, 410, 'past its last day');
 });
+
+test('member invites off deletes members\' group links; groups off, no group link works', async () => {
+  const boss = addUser('Boss');
+  run('UPDATE users SET is_admin = 1 WHERE id = ?', boss);
+  run('INSERT INTO group_members(group_id, user_id, joined_at) VALUES (?,?,?)', climbers, boss, now());
+  const linkBy = async userId => {
+    await request('POST', `/groups/${climbers}/link`, userId);
+    return get('SELECT token FROM invites WHERE group_id = ? ORDER BY rowid DESC LIMIT 1', climbers).token;
+  };
+  const exists = token => Boolean(get('SELECT 1 FROM invites WHERE token = ?', token));
+  const options = memberInvites => request('POST', '/admin/options', boss,
+    [['member_invites', memberInvites ? '1' : '0'], ['groups_enabled', '0'], ['groups_enabled', '1']]);
+
+  run('UPDATE app_settings SET member_invites = 1');
+  const members = await linkBy(dee);
+  const admins = await linkBy(boss);
+  await options(false);
+  assert.ok(!exists(members), 'a member\'s group link is deleted when member invites go off');
+  assert.ok(exists(admins), 'an admin\'s stays');
+
+  // made while off: join-only, and a later save of the options leaves it alone
+  const joinOnly = await linkBy(dee);
+  await options(false);
+  assert.ok(exists(joinOnly));
+
+  // groups off: no join page, no account, no join
+  run('UPDATE app_settings SET groups_enabled = 0');
+  assert.equal((await request('GET', `/invite/${admins}`, null)).status, 404);
+  assert.equal((await request('POST', `/invite/${admins}`, null, [['name', 'Gus'], ['password', 'long enough pw']]))
+    .status, 404);
+  assert.equal(get('SELECT COUNT(*) AS n FROM users WHERE name = ?', 'Gus').n, 0);
+  assert.equal((await request('GET', `/invite/${admins}`, eve)).status, 404);
+  run('UPDATE app_settings SET groups_enabled = 1');
+  assert.match((await request('GET', `/invite/${admins}`, null)).html, /name="password"/, 'back on: works again');
+});
+
+test('account creation by link is rate limited per client like login; a password reset link is not', async () => {
+  const link = auth.createInvite({ createdBy: null });
+  while (auth.signupAllowed('127.0.0.1')) {
+    auth.signupAttempted('127.0.0.1');
+  }
+  const out = await request('POST', `/invite/${link}`, null, [['name', 'Flood'], ['password', 'long enough pw']]);
+  assert.equal(out.status, 429);
+  assert.equal(get('SELECT COUNT(*) AS n FROM users WHERE name = ?', 'Flood').n, 0);
+  assert.ok(get('SELECT 1 FROM invites WHERE token = ? AND used_at IS NULL', link), 'the link is not spent');
+
+  const reset = auth.createInvite({ userId: dee });
+  assert.equal((await request('POST', `/invite/${reset}`, null, [['password', 'a new long password']])).status, 303);
+});

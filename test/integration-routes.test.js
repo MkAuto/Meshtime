@@ -11,6 +11,7 @@ const { all, get, run, now } = await import('../src/db.js');
 const { addDays, today } = await import('../src/lib.js');
 const auth = await import('../src/auth.js');
 const { routes } = await import('../src/routes.js');
+const { http } = await import('../src/sync.js');
 
 /** POSTs one form as member `userId`, the way server.js would; returns { status, html, location }. */
 async function post(userId, path, body) {
@@ -59,12 +60,12 @@ test('Fill ahead: the sync fills sync_days days from today, and lets go of the d
   run(`INSERT INTO free_days(user_id, date, part) VALUES (?, ?, 'am'), (?, ?, 'pm')`, fay, day(20), fay, day(25));
   run('INSERT INTO manual_days(user_id, date) VALUES (?, ?)', fay, day(25));
 
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = async () => new Response('BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n');
+  const realGet = http.get;
+  http.get = async () => 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n';
   try {
     await post(fay, '/settings/calendars/rules', [['busy_minutes', '120'], ['sync_days', '7']]);
   } finally {
-    globalThis.fetch = realFetch;
+    http.get = realGet;
   }
   const parts = all('SELECT date, part FROM free_days WHERE user_id = ? ORDER BY date', fay);
   assert.deepEqual(parts.map(row => [row.date, row.part]), [

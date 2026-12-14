@@ -1,3 +1,6 @@
+import { lookup as dnsLookup } from 'node:dns';
+import { request } from 'node:https';
+import { BlockList, isIP } from 'node:net';
 import ical from 'node-ical';
 import { all, get, run, now, tx } from './db.js';
 import { addDays, wallClock, today, SLOTS, DEFAULT_BUSY_MINUTES, DEFAULT_SYNC_DAYS } from './lib.js';
@@ -136,28 +139,127 @@ export function freePartsByDay(calendars, fromDate, toDate, {
 export const withoutFreeEvents = calendar =>
   Object.fromEntries(Object.entries(calendar).filter(([, event]) => event.transparency !== 'TRANSPARENT'));
 
+// ---- the download: https only, never to a private address ----
+// Members paste the links, and the server fetches them: without these checks a link (or a redirect from it) could
+// reach the LAN or the vps itself (SSRF). The check runs in the socket's own DNS lookup, so the address checked is
+// the one connected to: a name that resolves to a public address once and a private one the next (DNS rebinding)
+// gets nowhere.
+
+const MAX_REDIRECTS = 5;
+
+/** Loopback, private, link-local, CGNAT, multicast, reserved; IPv6 ULA, link-local and NAT64 too.
+ *  BlockList also matches IPv4-mapped IPv6 (::ffff:a.b.c.d) against the IPv4 rules, so those are covered. */
+const PRIVATE = new BlockList();
+for (const [net, prefix] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15],
+  ['224.0.0.0', 4], ['240.0.0.0', 4]]) {
+  PRIVATE.addSubnet(net, prefix, 'ipv4');
+}
+for (const [net, prefix] of [['::', 128], ['::1', 128], ['64:ff9b::', 96], ['2002::', 16],
+  ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]) {
+  PRIVATE.addSubnet(net, prefix, 'ipv6');
+}
+
+/** Whether `address` (an IP literal) is one the server must not fetch from. */
+export const isPrivateAddress = address => PRIVATE.check(address, isIP(address) === 6 ? 'ipv6' : 'ipv4');
+
+const blocked = () => new Error('sync.privateAddress');
+
+/** dns.lookup, refusing a name if any of its addresses is private. */
+function publicLookup(hostname, options, callback) {
+  dnsLookup(hostname, { ...options, all: true }, (err, addresses) => {
+    if (err) {
+      return callback(err);
+    }
+    if (addresses.some(({ address }) => isPrivateAddress(address))) {
+      return callback(blocked());
+    }
+    if (options.all) {
+      return callback(null, addresses);
+    }
+    callback(null, addresses[0].address, addresses[0].family);
+  });
+}
+
+/** One GET; resolves to { status, location, text } (text only for a 2xx). */
+function getOnce(url, signal) {
+  return new Promise((resolve, reject) => {
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    // An IP in the link skips the DNS lookup, so it is checked here.
+    if (isIP(host) && isPrivateAddress(host)) {
+      return reject(blocked());
+    }
+    const req = request(url, { lookup: publicLookup, signal, headers: { accept: 'text/calendar, */*', 'user-agent': 'Meshtime' } }, res => {
+      const status = res.statusCode;
+      if (status < 200 || status >= 300) {
+        res.resume();
+        return resolve({ status, location: res.headers.location });
+      }
+      if (Number(res.headers['content-length']) > MAX_CALENDAR_BYTES) {
+        res.destroy();
+        return reject(new Error('sync.tooBig'));
+      }
+      const chunks = [];
+      let size = 0;
+      res.on('data', chunk => {
+        size += chunk.length;
+        if (size > MAX_CALENDAR_BYTES) {
+          res.destroy();
+          return reject(new Error('sync.tooBig'));
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => resolve({ status, text: Buffer.concat(chunks).toString('utf8') }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+/**
+ * Downloads one https link, following up to MAX_REDIRECTS redirects that stay on https, within FETCH_TIMEOUT_MS in
+ * all. Resolves to the body, or throws like fetchCalendar. In an object so tests can swap it.
+ */
+export const http = {
+  async get(link) {
+    const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    let url = new URL(link);
+    for (let hop = 0; ; hop++) {
+      if (url.protocol !== 'https:') {
+        throw new Error('sync.notHttps');
+      }
+      let answer;
+      try {
+        answer = await getOnce(url, signal);
+      } catch (err) {
+        if (err.message.startsWith('sync.')) {
+          throw err;
+        }
+        // the cause (DNS, TLS, timeout...) is kept for errors.log; the member only sees the message
+        throw new Error('sync.unreachable', { cause: err });
+      }
+      if (answer.status >= 300 && answer.status < 400 && answer.location && hop < MAX_REDIRECTS) {
+        url = new URL(answer.location, url);
+        continue;
+      }
+      if (answer.text === undefined) {
+        throw new Error(`sync.httpStatus ${answer.status}`);
+      }
+      return answer.text;
+    }
+  },
+};
+
 /**
  * Downloads and parses one secret iCal link. Throws an Error whose message can be shown to the member: our own are a
  * key in src/locales, with the HTTP status after a space for sync.httpStatus (syncErrorText in src/i18n.js reads
  * them); node-ical's are its own text.
  */
 export async function fetchCalendar(url) {
-  let response;
-  try {
-    response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'follow' });
-  } catch (err) {
-    // the cause (DNS, TLS, timeout...) is kept for errors.log; the member only sees the message
-    throw new Error('sync.unreachable', { cause: err });
-  }
-  if (!response.ok) {
-    throw new Error(`sync.httpStatus ${response.status}`);
-  }
-  if (Number(response.headers.get('content-length')) > MAX_CALENDAR_BYTES) {
-    throw new Error('sync.tooBig');
-  }
-  const text = await response.text();
-  if (text.length > MAX_CALENDAR_BYTES || !text.includes('BEGIN:VCALENDAR')) {
-    throw new Error(text.length > MAX_CALENDAR_BYTES ? 'sync.tooBig' : 'sync.notIcal');
+  const text = await http.get(url);
+  if (!text.includes('BEGIN:VCALENDAR')) {
+    throw new Error('sync.notIcal');
   }
   return ical.sync.parseICS(text);
 }

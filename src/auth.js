@@ -225,33 +225,40 @@ export function credentialUser({ id, clientDataJSON, authenticatorData, signatur
 export const credentialOwner = id => get(`SELECT u.name FROM credentials c
   JOIN users u ON u.id = c.user_id WHERE c.id = ?`, id)?.name;
 
-// ---- login rate limit ----
+// ---- rate limits: login failures, and account creation by invite link ----
 // Keyed per client address and per account, so one stranger's failures cannot lock everyone out.
 // A much higher global cap stays as a backstop against a distributed flood.
+// Account creation uses the same window and limits (no account key: the name is new), in counters of its own, so
+// a sign-up flood never blocks a member's login, nor login failures someone's sign-up.
 // ponytail: in-memory, resets on restart; persist in the DB if that ever matters.
 const WINDOW_MS = 15 * 60000;
 const LIMITS = { ip: 20, account: 10, all: 500 };
-const failures = new Map(); // 'ip:1.2.3.4' | 'account:alice' | 'all' -> [timestamps]
+const attempts = new Map(); // 'ip:1.2.3.4' | 'account:alice' | 'all' | 'signup:ip:1.2.3.4' | 'signup:all' -> [timestamps]
 
-const recent = key => (failures.get(key) || []).filter(at => at > Date.now() - WINDOW_MS);
-const keysFor = (ip, account) => [
-  ['ip', 'ip:' + ip],
-  ...(account ? [['account', 'account:' + account.toLowerCase()]] : []),
-  ['all', 'all'],
+const recent = key => (attempts.get(key) || []).filter(at => at > Date.now() - WINDOW_MS);
+const keysFor = (ip, account, prefix = '') => [
+  ['ip', prefix + 'ip:' + ip],
+  ...(account ? [['account', prefix + 'account:' + account.toLowerCase()]] : []),
+  ['all', prefix + 'all'],
 ];
+const allowed = keys => keys.every(([kind, key]) => recent(key).length < LIMITS[kind]);
 
-/** `account` is the submitted name, or the credential id for a passkey login. */
-export const loginAllowed = (ip, account = '') =>
-  keysFor(ip, account).every(([kind, key]) => recent(key).length < LIMITS[kind]);
-
-export function loginFailed(ip, account = '') {
-  for (const [, key] of keysFor(ip, account)) {
-    failures.set(key, [...recent(key), Date.now()]);
+function record(keys) {
+  for (const [, key] of keys) {
+    attempts.set(key, [...recent(key), Date.now()]);
   }
-  // Drop keys whose failures have all aged out, so the map does not grow forever.
-  for (const [key, at] of failures) {
+  // Drop keys whose attempts have all aged out, so the map does not grow forever.
+  for (const [key, at] of attempts) {
     if (!at.some(t => t > Date.now() - WINDOW_MS)) {
-      failures.delete(key);
+      attempts.delete(key);
     }
   }
 }
+
+/** `account` is the submitted name, or the credential id for a passkey login. */
+export const loginAllowed = (ip, account = '') => allowed(keysFor(ip, account));
+export const loginFailed = (ip, account = '') => record(keysFor(ip, account));
+
+/** Account creation by invite link: every attempt that gets as far as hashing the password counts. */
+export const signupAllowed = ip => allowed(keysFor(ip, '', 'signup:'));
+export const signupAttempted = ip => record(keysFor(ip, '', 'signup:'));

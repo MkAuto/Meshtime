@@ -607,7 +607,9 @@
     "unreachable": "Impossible de joindre ce lien.",
     "httpStatus": "Le calendrier a répondu {{status}}. Vérifiez que le lien est bien l'adresse iCal secrète.",
     "tooBig": "Ce calendrier est trop volumineux (plus de 5 Mo).",
-    "notIcal": "Ce lien n'est pas un calendrier iCal."
+    "notIcal": "Ce lien n'est pas un calendrier iCal.",
+    "privateAddress": "Ce lien mène à une adresse de réseau privé. Utilisez le lien iCal secret public du calendrier.",
+    "notHttps": "Ce lien redirige vers une adresse qui n'est pas en https."
   },
   "banner": {
     "tones": {

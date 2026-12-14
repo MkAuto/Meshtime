@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import ical from 'node-ical';
-import { freePartsByDay, freePartsAround, withoutFreeEvents } from '../src/sync.js';
+import { freePartsByDay, freePartsAround, withoutFreeEvents, isPrivateAddress, fetchCalendar } from '../src/sync.js';
 
 // Times are TZID'd in TIME_ZONE (pinned to America/Toronto for tests by test/test.env).
 const calendar = events => ical.sync.parseICS(`BEGIN:VCALENDAR\r\n${events.map(lines => [
@@ -102,4 +102,19 @@ test('freePartsAround: another group\'s events take a member\'s free parts by th
     { ignore_words: 'dîner'.normalize('NFC') }), ['all'], 'accents in two Unicode forms');
   assert.deepEqual(freePartsAround(['all'], day, [event('Café', day)], { ignore_words: 'cafe' }), ['all'],
     'typed without the accent');
+});
+
+test('the server never fetches a private address: in the link, behind a name, or over http', async () => {
+  for (const address of ['127.0.0.1', '10.1.2.3', '172.20.0.1', '192.168.1.10', '169.254.169.254', '100.64.0.1',
+    '0.0.0.0', '::1', '::', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:7f00:1', '64:ff9b::a00:1']) {
+    assert.ok(isPrivateAddress(address), address);
+  }
+  for (const address of ['8.8.8.8', '142.250.72.14', '2607:f8b0:4004:c1b::64']) {
+    assert.ok(!isPrivateAddress(address), address);
+  }
+  for (const link of ['https://127.0.0.1/cal.ics', 'https://[::1]/cal.ics', 'https://localhost/cal.ics',
+    'https://169.254.169.254/latest/meta-data/']) {
+    await assert.rejects(fetchCalendar(link), { message: 'sync.privateAddress' }, link);
+  }
+  await assert.rejects(fetchCalendar('http://example.com/cal.ics'), { message: 'sync.notHttps' });
 });
