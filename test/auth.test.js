@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { verifyWebAuthn, RP_ID, ORIGIN } from '../src/lib.js';
-import { loginAllowed, loginFailed } from '../src/auth.js';
+import { loginAllowed, loginFailed, signupAllowed, signupAttempted } from '../src/auth.js';
 
 // ---- passkeys ----
 // The whole trust boundary of passkey login: every one of these checks is what stops a forged
@@ -89,4 +89,17 @@ test('login limiter: failures with no name cannot block passkey login for others
     loginFailed('10.9.0.' + i, ''); // ten clients, under the per-client limit, all with an empty name
   }
   assert.equal(loginAllowed('10.9.1.1'), true, 'the passkey options request from someone else still passes');
+});
+
+test('account creation: the login\'s limits, in counters of its own', () => {
+  for (let i = 0; i < 20; i++) {
+    signupAttempted('10.7.0.1');
+  }
+  assert.equal(signupAllowed('10.7.0.1'), false, 'the same per-client limit as login failures');
+  assert.equal(signupAllowed('10.7.0.2'), true, 'another client still signs up');
+  assert.equal(loginAllowed('10.7.0.1'), true, 'sign-ups never block a login');
+  for (let i = 0; i < 20; i++) {
+    loginFailed('10.7.0.3');
+  }
+  assert.equal(signupAllowed('10.7.0.3'), true, 'nor login failures a sign-up');
 });

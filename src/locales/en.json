@@ -607,7 +607,9 @@
     "unreachable": "Could not reach that link.",
     "httpStatus": "The calendar answered {{status}}. Check that the link is the secret iCal address.",
     "tooBig": "That calendar is too big (over 5 MB).",
-    "notIcal": "That link is not an iCal calendar."
+    "notIcal": "That link is not an iCal calendar.",
+    "privateAddress": "That link points to a private network address. Use the calendar's public secret iCal link.",
+    "notHttps": "That link redirects to an address that is not https."
   },
   "banner": {
     "tones": {
